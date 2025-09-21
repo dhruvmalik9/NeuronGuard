@@ -1,0 +1,132 @@
+#!/bin/bash
+# DPO Test Script - Simple Python execution (NO DeepSpeed, NO Accelerate)
+# 30 Minute Validation Run using direct Python execution
+# Similar to successful SFT training approach
+# Based on Llama-2-7b-hf_sharegpt_ia3_ff_42 checkpoint
+
+export HF_DATASETS_CACHE=/data1/cjh/.cache
+export HF_TOKEN=
+export WANDB_PROJECT='DPO_Test_Simple'
+
+data_root=/data1/cjh/Alignment
+model_root=/data2
+model_root1=${data_root}/output
+NUM_GPUS=4
+BATCH_SIZE_PER_GPU=1  # Memory-optimized
+TOTAL_BATCH_SIZE=16   # Much smaller for simple execution
+GRADIENT_ACC_STEPS=$(($TOTAL_BATCH_SIZE/$NUM_GPUS/$BATCH_SIZE_PER_GPU))
+
+# Fixed configuration for Llama-2-7b with existing IA3 checkpoint
+BASE_MODEL=Llama-2-7b-hf
+PEFT_NAME=sharegpt_ia3_ff_42
+MODEL=${BASE_MODEL}_${PEFT_NAME}
+datasets=(data/raw_train/IEFeedback/IEFeedback_OpenSource_Dataset.json)
+save_name=(test_30min_simple)
+
+echo "=== DPO 30-MINUTE TEST RUN (SIMPLE PYTHON) ==="
+echo "Base Model: ${BASE_MODEL}"
+echo "PEFT Checkpoint: ${MODEL}"
+echo "PEFT Path: ${model_root1}/${MODEL}"
+echo "Dataset: ${datasets[0]}"
+echo "Test Duration: ~30 minutes"
+echo "Purpose: Verify model saving and CUDA compatibility with simple Python execution"
+echo "Output Directory: ${model_root1}/${MODEL}_${save_name[0]}_dpo_test"
+echo "==============================================="
+
+# Verify checkpoint exists
+if [ ! -d "${model_root1}/${MODEL}" ]; then
+    echo "ERROR: PEFT checkpoint not found at ${model_root1}/${MODEL}"
+    echo "Available checkpoints:"
+    ls -la ${model_root1}/
+    exit 1
+fi
+
+echo "✅ PEFT checkpoint verified at: ${model_root1}/${MODEL}"
+
+# Create log file with timestamp
+LOG_FILE="/home/dhruvmalik9/SafetyNeuron/dpo_test_30min_simple_$(date +%Y%m%d_%H%M%S).log"
+echo "📝 Training logs will be saved to: ${LOG_FILE}"
+
+# Start time tracking
+START_TIME=$(date +%s)
+echo "🚀 Starting DPO test (Simple Python) at: $(date)"
+
+# Set CUDA devices for multi-GPU
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+
+# DPO Test Training Command - Direct Python execution (Flash Attention Fixed)
+timeout 30m python -m src.training.dpo_fixed \
+    --beta 0.1 \
+    --cache_dir /data1/cjh/.cache \
+    --model_name_or_path ${model_root}/${BASE_MODEL} \
+    --tokenizer_name ${model_root}/${BASE_MODEL} \
+    --use_flash_attn True \
+    --use_fast_tokenizer False \
+    --remove_unused_columns False \
+    --train_file ${data_root}/${datasets[0]} \
+    --test_file ${data_root}/${datasets[0]} \
+    --max_seq_length 1024 \
+    --max_prompt_length 512 \
+    --preprocessing_num_workers 16 \
+    --do_train \
+    --per_device_train_batch_size $BATCH_SIZE_PER_GPU \
+    --per_device_eval_batch_size 1 \
+    --gradient_accumulation_steps $GRADIENT_ACC_STEPS \
+    --learning_rate 5e-4 \
+    --lr_scheduler_type cosine \
+    --warmup_ratio 0.1 \
+    --weight_decay 0.1 \
+    --logging_steps 1 \
+    --save_strategy steps \
+    --save_steps 25 \
+    --max_steps 50 \
+    --output_dir ${model_root1}/${MODEL}_${save_name[0]}_dpo_test \
+    --report_to=none \
+    --bf16 True \
+    --gradient_checkpointing True \
+    --peft_name_or_path ${model_root1}/${MODEL} \
+    --use_ia3 \
+    --ia3_module down_proj \
+    --feedforward_modules down_proj \
+    --seed 42 2>&1 | tee ${LOG_FILE}
+
+# Capture exit code
+EXIT_CODE=$?
+END_TIME=$(date +%s)
+DURATION=$((END_TIME - START_TIME))
+
+echo ""
+echo "=== TEST RESULTS (SIMPLE PYTHON) ==="
+echo "Duration: ${DURATION} seconds"
+echo "Exit Code: ${EXIT_CODE}"
+echo "Log File: ${LOG_FILE}"
+
+if [ $EXIT_CODE -eq 124 ]; then
+    echo "✅ Test completed successfully (timeout as expected)"
+    echo "🔍 Checking for saved checkpoints..."
+    
+    OUTPUT_DIR="${model_root1}/${MODEL}_${save_name[0]}_dpo_test"
+    if [ -d "${OUTPUT_DIR}" ]; then
+        echo "✅ Output directory created: ${OUTPUT_DIR}"
+        ls -la "${OUTPUT_DIR}/"
+        
+        # Check for checkpoint subdirectories
+        if ls "${OUTPUT_DIR}"/checkpoint-* 1> /dev/null 2>&1; then
+            echo "✅ Checkpoints found - Model saving working correctly!"
+            ls -la "${OUTPUT_DIR}"/checkpoint-*/
+        else
+            echo "⚠️ No checkpoints found - May need more time for first save"
+        fi
+    else
+        echo "❌ Output directory not created"
+    fi
+    
+elif [ $EXIT_CODE -eq 0 ]; then
+    echo "✅ Training completed normally"
+else
+    echo "❌ Training failed with exit code: ${EXIT_CODE}"
+    echo "📋 Check log file for details: ${LOG_FILE}"
+fi
+
+echo "================================="
+echo "🔍 For detailed analysis, review the log file: ${LOG_FILE}"
